@@ -1,12 +1,15 @@
 import {
-  ALL_FORMATS, BlobSource, Conversion, Input, Mp4OutputFormat, Output,
-  StreamTarget, WebMOutputFormat,
+  ALL_FORMATS, BlobSource, Conversion, Input, MovOutputFormat, Mp4OutputFormat, Output,
+  StreamTarget, UnsupportedInputFormatError, WebMOutputFormat,
 } from './vendor/mediabunny.min.mjs';
 
 const $ = (id) => document.getElementById(id);
 const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
 const sec = (s) => `${s.toFixed(2)} s`;
 const TEMP_PREFIX = 'trim-test-';
+const WEBM_VIDEO = ['vp8', 'vp9', 'av1'];
+const WEBM_AUDIO = ['none', 'opus', 'vorbis'];
+const UNSUPPORTED = 'Sorry, this kind of video can’t be trimmed here.';
 
 let file = null;
 let info = null;
@@ -43,12 +46,80 @@ async function inspect(blob) {
       height: video.displayHeight,
       fps: stats.averagePacketRate,
       bitrate: stats.averageBitrate,
-      audioCodec: audio?.codec ?? 'none',
+      audioCodec: audio ? audio.codec ?? 'unknown' : 'none',
       canDecode: await video.canDecode(),
+      canHear: !audio || await audio.canDecode(),
+      rotation: video.rotation,
+      hdr: await video.hasHighDynamicRange(),
     };
   } finally {
     input.dispose();
   }
+}
+
+// The browser can load a file and still show no picture, for example by playing only
+// its sound. Wait for a first frame, and check that it has a size.
+function loadPreview(blob) {
+  const player = $('player');
+  URL.revokeObjectURL(player.src);
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      player.onloadeddata = player.onerror = null;
+      resolve(!player.error && player.videoWidth > 0);
+    };
+    const timer = setTimeout(done, 10000);
+    player.onloadeddata = player.onerror = done;
+    player.preload = 'auto';
+    player.src = URL.createObjectURL(blob);
+  });
+}
+
+// What to tell the user on opening. `usable` is false if there is no point in trimming.
+function support({ videoCodec, canDecode, canPreview, canHear, audioCodec }) {
+  const messages = [];
+  if (!canDecode && (!videoCodec || (!canPreview && videoCodec !== 'hevc'))) {
+    return { usable: false, message: UNSUPPORTED };
+  }
+  if (!canDecode && !canPreview) {
+    messages.push('This computer can’t show this video, so there is no preview. Only the fast method will work, and the saved video won’t play on this computer.');
+  } else if (!canDecode) {
+    messages.push('Only the fast method will work for this video on this computer.');
+  } else if (!canPreview) {
+    messages.push('This video can be trimmed, but there is no preview.');
+  }
+  if (!canPreview) messages.push('Type the start and end times instead.');
+  if (audioCodec === 'unknown') messages.push('The sound can’t be saved, so the new video will be silent.');
+  else if (!canHear) messages.push('This computer can’t play the sound in this video.');
+  return { usable: true, message: messages.join(' ') };
+}
+
+async function describe() {
+  const { quota, usage } = await navigator.storage.estimate();
+  const yes = (value) => (value ? 'yes' : 'no');
+  return [
+    `Browser: ${navigator.userAgent}`,
+    `Processor threads: ${navigator.hardwareConcurrency}, memory: ${navigator.deviceMemory ?? '?'} GB`,
+    `Storage available to page: ${mb(quota - usage)}`,
+    `Video: ${info.width}x${info.height}, ${info.fps.toFixed(1)} fps, ${info.codecString ?? 'unknown format'}, audio ${info.audioCodec}`,
+    `Rotation: ${info.rotation}, HDR: ${yes(info.hdr)}`,
+    `File: ${mb(file.size)}, ${sec(info.duration)}, opened in ${sec(info.openTime)}`,
+    `Can decode: ${yes(info.canDecode)}, can preview: ${yes(info.canPreview)}, can play sound: ${yes(info.canHear)}`,
+    `Hardware encoding: H.264 ${await hardwareEncode('avc1.640028')}, VP9 ${await hardwareEncode('vp09.00.40.08')}`,
+  ];
+}
+
+function showReport(lines) {
+  $('report').textContent = lines.join('\n');
+  $('results').hidden = false;
+}
+
+// Keep the original sound without re-encoding it, in a file type that suits it.
+// Many apps can't play uncompressed (PCM) sound in an MP4, but MOV is made for it.
+function outputType(toMp4) {
+  if (info.audioCodec.startsWith('pcm') || ['ulaw', 'alaw'].includes(info.audioCodec)) return 'mov';
+  if (!toMp4 && WEBM_VIDEO.includes(info.videoCodec) && WEBM_AUDIO.includes(info.audioCodec)) return 'webm';
+  return 'mp4';
 }
 
 async function hardwareEncode(codec) {
@@ -64,14 +135,14 @@ async function hardwareEncode(codec) {
 }
 
 async function trim({ name, exact, toMp4 }, start, end) {
-  const isWebM = !toMp4 && ['vp8', 'vp9', 'av1'].includes(info.videoCodec);
-  const ext = isWebM ? 'webm' : 'mp4';
+  const ext = outputType(toMp4);
   const dir = await navigator.storage.getDirectory();
   const tempName = `${TEMP_PREFIX}${name}.${ext}`;
   const handle = await dir.getFileHandle(tempName, { create: true });
   const input = openInput(file);
   const output = new Output({
-    format: isWebM ? new WebMOutputFormat() : new Mp4OutputFormat({ fastStart: false }),
+    format: ext === 'webm' ? new WebMOutputFormat()
+      : new (ext === 'mov' ? MovOutputFormat : Mp4OutputFormat)({ fastStart: false }),
     target: new StreamTarget(await handle.createWritable(), { chunked: true }),
   });
   const began = performance.now();
@@ -79,12 +150,13 @@ async function trim({ name, exact, toMp4 }, start, end) {
     conversion = await Conversion.init({
       input, output,
       tracks: 'primary',
-      trim: { start, end },
+      trim: { start: start + info.offset, end: end + info.offset },
       showWarnings: false,
       ...(exact ? {
         video: {
           forceTranscode: true,
-          codec: toMp4 ? 'avc' : info.videoCodec,
+          // Anything that isn't a WebM format is saved as H.264, which plays almost anywhere.
+          codec: !toMp4 && WEBM_VIDEO.includes(info.videoCodec) ? info.videoCodec : 'avc',
           // Generous, so quality loss should not be visible.
           bitrate: Math.round(Math.max(info.bitrate * 1.5, info.width * info.height * info.fps * 0.06)),
         },
@@ -118,22 +190,40 @@ $('file').onchange = async () => {
   file = $('file').files[0];
   if (!file) return;
   $('editor').hidden = $('results').hidden = true;
+  $('downloads').replaceChildren();
+  $('copy').textContent = 'Copy results';
+  $('player').pause();
+  $('file').disabled = true;
   $('status').textContent = 'Opening…';
   try {
     await clearTemp();
     const began = performance.now();
     info = await inspect(file);
-    URL.revokeObjectURL($('player').src);
-    $('player').src = URL.createObjectURL(file);
+    info.canPreview = await loadPreview(file);
     info.openTime = (performance.now() - began) / 1000;
+    // Some files don't start counting at zero. With no preview to show the file's own
+    // times, count from the first frame.
+    info.offset = info.canPreview ? 0 : Math.max(0, info.videoStart);
+    info.duration -= info.offset;
+    showReport(await describe());
+
+    const { usable, message } = support(info);
+    if (!usable) {
+      $('status').textContent = message;
+      return;
+    }
     const start = info.duration > 20 ? 10.5 : info.duration / 4;
     $('start').value = start.toFixed(2);
     $('end').value = Math.min(start + 60, info.duration).toFixed(2);
+    $('player').hidden = $('setStart').hidden = $('setEnd').hidden = !info.canPreview;
     $('editor').hidden = false;
-    $('status').textContent = 'Ready. One minute is selected; you can change it.';
-    if (info.duration <= start + 60) $('status').textContent = 'Ready.';
+    const selected = info.duration > start + 60 ? 'One minute is selected; you can change it.' : '';
+    $('status').textContent = [message || 'Ready.', selected].filter(Boolean).join(' ');
   } catch (error) {
-    $('status').textContent = `This file could not be opened. ${error.message}`;
+    $('status').textContent = error instanceof UnsupportedInputFormatError
+      ? UNSUPPORTED : `This file could not be opened. ${error.message}`;
+  } finally {
+    $('file').disabled = false;
   }
 };
 $('setStart').onclick = () => { $('start').value = $('player').currentTime.toFixed(2); };
@@ -160,26 +250,23 @@ $('run').onclick = async () => {
   const lock = await navigator.wakeLock?.request('screen').catch(() => null);
   try {
     await clearTemp();
-    const { quota, usage } = await navigator.storage.estimate();
     const lines = [
-      `Browser: ${navigator.userAgent}`,
-      `Processor threads: ${navigator.hardwareConcurrency}, memory: ${navigator.deviceMemory ?? '?'} GB`,
-      `Storage available to page: ${mb(quota - usage)}`,
-      `Video: ${info.width}x${info.height}, ${info.fps.toFixed(1)} fps, ${info.codecString}, audio ${info.audioCodec}`,
-      `File: ${mb(file.size)}, ${sec(info.duration)}, opened in ${sec(info.openTime)}`,
-      `Can decode: ${info.canDecode ? 'yes' : 'no'}`,
-      `Hardware encoding: H.264 ${await hardwareEncode('avc1.640028')}, VP9 ${await hardwareEncode('vp09.00.40.08')}`,
+      ...await describe(),
       `Selection: ${sec(start)} to ${sec(end)} (${sec(end - start)})`,
     ];
-    const show = () => { $('report').textContent = lines.join('\n'); $('results').hidden = false; };
     const tests = [
       { name: 'fast', label: 'Fast (copy)' },
       { name: 'exact', label: 'Exact (re-encode)', exact: true },
     ];
-    if (info.videoCodec !== 'avc') tests.push({ name: 'exact-mp4', label: 'Exact, saved as H.264 MP4', exact: true, toMp4: true });
+    if (WEBM_VIDEO.includes(info.videoCodec)) tests.push({ name: 'exact-mp4', label: 'Exact, saved as H.264 MP4', exact: true, toMp4: true });
 
     for (const test of tests) {
       if (cancelled) break;
+      if (test.exact && !info.canDecode) {
+        lines.push('', `${test.label}: skipped, this computer can't decode the video`);
+        showReport(lines);
+        continue;
+      }
       $('status').textContent = `Testing: ${test.label}. Keep this page open.`;
       $('progress').value = 0;
       try {
@@ -200,7 +287,7 @@ $('run').onclick = async () => {
       } catch (error) {
         lines.push('', `${test.label}: ${cancelled ? 'cancelled' : `failed. ${error.message}`}`);
       }
-      show();
+      showReport(lines);
     }
     $('status').textContent = cancelled ? 'Cancelled.' : 'Finished.';
   } catch (error) {
