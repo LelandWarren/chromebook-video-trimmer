@@ -3,6 +3,7 @@
 A simple video trimmer that runs in the browser. No account, no upload, no watermark.
 
 - [SPEC.md](SPEC.md): what v1 must do, and the roadmap
+- [HANDOFF.md](HANDOFF.md): next task, supporting more file types
 - [prototype/](prototype/): a speed test for real Chromebooks
 
 ## Run the speed test
